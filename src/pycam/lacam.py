@@ -361,6 +361,283 @@ class LaCAM:
             self.info(1, "failure due to timeout")
         return self.backtrack(N_goal)
 
+
+    def lifelong_solve_restart(
+        self,
+        grid: Grid,
+        starts: Config,
+        initial_goals: list[Coord],
+        goal_generator,
+        steps: int = 100,
+        time_limit_ms: int = 1000,
+        seed: int = 0,
+        verbose: int = 1,
+    ) -> Configs:
+        self.verbose = verbose
+        self.deadline = Deadline(time_limit_ms)
+        self.goals = list(initial_goals)
+        goals = list(initial_goals)
+        self.info(1, "start lifelong MAPF (full LaCAM loop)")
+
+        self.grid = grid
+        self.num_agents = len(starts)
+        self.rng = np.random.default_rng(seed)
+
+        # =========================
+        # INIT FROM USER
+        # =========================
+        Q = starts
+
+        trajectory = [Q]
+
+        OPEN = deque()
+        EXPLORED = {}
+
+        def reset_search(current_Q, current_goals):
+            self.occupied_from = np.full(self.grid.shape, NO_AGENT, dtype=int)
+            self.occupied_to = np.full(self.grid.shape, NO_AGENT, dtype=int)
+
+            self.dist_tables = [
+                DistTable(self.grid, g) for g in current_goals
+            ]
+
+            OPEN.clear()
+            EXPLORED.clear()
+
+            N_init = HighLevelNode(
+                Q=current_Q,
+                order=self.get_order(current_Q),
+                h=self.get_h_value(current_Q),
+            )
+
+            OPEN.appendleft(N_init)
+            EXPLORED[N_init.Q] = N_init
+
+        # initial setup
+        reset_search(Q, goals)
+
+        for step in range(steps):
+            print(goals)
+            if self.deadline.is_expired:
+                break
+
+            # =========================
+            # CHECK GOALS
+            # =========================
+            restart = False
+
+            for i in range(self.num_agents):
+                if Q[i] == goals[i]:
+
+                    old = goals[i]
+                    new = goal_generator(i)
+
+                    while new == old:
+                        new = goal_generator(i)
+
+                    goals[i] = new
+
+                    if verbose:
+                        self.info(1, f"[t={step}] agent {i}: {old} -> {new}")
+
+                    restart = True
+
+            # =========================
+            # RESTART IF NEEDED
+            # =========================
+            if restart:
+                reset_search(Q, goals)
+
+            # =========================
+            # ONE LaCAM STEP (same as _solve)
+            # =========================
+            if len(OPEN) == 0:
+                reset_search(Q, goals)
+
+            N = OPEN[0]
+
+            if len(N.tree) == 0:
+                OPEN.popleft()
+                trajectory.append(Q)
+                continue
+
+            C = N.tree.popleft()
+
+            if C.depth < self.num_agents:
+                i = N.order[C.depth]
+                v = N.Q[i]
+                cands = [v] + get_neighbors(self.grid, v)
+                self.rng.shuffle(cands)
+                for u in cands:
+                    N.tree.append(C.get_child(i, u))
+
+            Q_to = self.configuration_generator(N, C)
+
+            if Q_to is None:
+                trajectory.append(Q)
+                continue
+
+            if Q_to in EXPLORED:
+                N_known = EXPLORED[Q_to]
+                N.neighbors.add(N_known)
+                OPEN.appendleft(N_known)
+            else:
+                N_new = HighLevelNode(
+                    Q=Q_to,
+                    parent=N,
+                    order=self.get_order(Q_to),
+                    g=N.g + self.get_edge_cost(N.Q, Q_to),
+                    h=self.get_h_value(Q_to),
+                )
+                N.neighbors.add(N_new)
+                OPEN.appendleft(N_new)
+                EXPLORED[Q_to] = N_new
+
+            Q = Q_to
+            trajectory.append(Q)
+
+        return trajectory
+
+    def lifelong_solve_replanning(
+        self,
+        grid: Grid,
+        starts: Config,
+        initial_goals: list[Coord],
+        goal_generator,
+        steps: int = 100,
+        time_limit_ms: int = 1000,
+        seed: int = 0,
+        verbose: int = 1,
+    ) -> Configs:
+
+        self.verbose = verbose
+        self.deadline = Deadline(time_limit_ms)
+
+        self.grid = grid
+        self.num_agents = len(starts)
+        self.rng = np.random.default_rng(seed)
+
+        self.info(1, "start lifelong MAPF (soft replanning)")
+
+        # =========================
+        # STATE
+        # =========================
+        Q = starts
+        goals = list(initial_goals)
+
+        self.goals = goals
+
+        trajectory = [Q]
+
+        # =========================
+        # INITIAL LaCAM STATE
+        # =========================
+        self.occupied_from = np.full(self.grid.shape, NO_AGENT, dtype=int)
+        self.occupied_to = np.full(self.grid.shape, NO_AGENT, dtype=int)
+
+        self.dist_tables = [
+            DistTable(self.grid, g) for g in goals
+        ]
+
+        OPEN = deque()
+        EXPLORED = {}
+
+        N_init = HighLevelNode(
+            Q=Q,
+            order=self.get_order(Q),
+            h=self.get_h_value(Q),
+        )
+
+        OPEN.appendleft(N_init)
+        EXPLORED[N_init.Q] = N_init
+
+        # =========================
+        # MAIN LOOP
+        # =========================
+        for step in range(steps):
+
+            if self.deadline.is_expired:
+                break
+
+            # ======================================================
+            # 1. SOFT GOAL UPDATE (NO RESET)
+            # ======================================================
+            for i in range(self.num_agents):
+                if Q[i] == goals[i]:
+
+                    old = goals[i]
+                    new = goal_generator(i)
+
+                    # avoid same goal
+                    while new == old:
+                        new = goal_generator(i)
+
+                    goals[i] = new
+
+                    # 🔥 SOFT REPLAN: ONLY UPDATE HEURISTIC FOR THIS AGENT
+                    self.dist_tables[i] = DistTable(self.grid, new)
+
+                    if verbose:
+                        self.info(1, f"[t={step}] agent {i}: {old} -> {new}")
+
+            # ======================================================
+            # 2. LaCAM STEP (UNCHANGED CORE LOGIC)
+            # ======================================================
+            if len(OPEN) == 0:
+                # fallback: reinsert current state
+                N_init = HighLevelNode(
+                    Q=Q,
+                    order=self.get_order(Q),
+                    h=self.get_h_value(Q),
+                )
+                OPEN.appendleft(N_init)
+                EXPLORED[N_init.Q] = N_init
+
+            N = OPEN[0]
+
+            if len(N.tree) == 0:
+                OPEN.popleft()
+                trajectory.append(Q)
+                continue
+
+            C = N.tree.popleft()
+
+            if C.depth < self.num_agents:
+                i = N.order[C.depth]
+                v = N.Q[i]
+                cands = [v] + get_neighbors(self.grid, v)
+                self.rng.shuffle(cands)
+                for u in cands:
+                    N.tree.append(C.get_child(i, u))
+
+            Q_to = self.configuration_generator(N, C)
+
+            if Q_to is None:
+                trajectory.append(Q)
+                continue
+
+            if Q_to in EXPLORED:
+                N_known = EXPLORED[Q_to]
+                N.neighbors.add(N_known)
+                OPEN.appendleft(N_known)
+            else:
+                N_new = HighLevelNode(
+                    Q=Q_to,
+                    parent=N,
+                    order=self.get_order(Q_to),
+                    g=N.g + self.get_edge_cost(N.Q, Q_to),
+                    h=self.get_h_value(Q_to),
+                )
+                N.neighbors.add(N_new)
+                OPEN.appendleft(N_new)
+                EXPLORED[Q_to] = N_new
+
+            # move forward
+            Q = Q_to
+            trajectory.append(Q)
+
+        return trajectory
+
     @staticmethod
     def backtrack(_N: HighLevelNode | None) -> Configs:
         """Reconstruct solution path by following parent pointers.
